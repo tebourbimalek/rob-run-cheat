@@ -189,11 +189,24 @@ static uint32_t queryMask(HANDLE h) {
 }
 
 static const char* maskName(uint32_t m) {
-  switch (m) {
-    case 0x1F0FFF: return "ALL_ACCESS";
-    case 0x1FFFFF: return "ALL_ACCESS|SYNCHRONIZE";
-    default: return "";
+  if (m == 0x1F0FFF) return "ALL_ACCESS";
+  if (m == 0x1FFFFF) return "ALL_ACCESS|SYNCHRONIZE";
+  static thread_local char buf[160];
+  buf[0] = 0;
+  struct { uint32_t bit; const char* name; } bits[] = {
+    {PROCESS_TERMINATE, "TERMINATE"}, {PROCESS_CREATE_THREAD, "CREATE_THREAD"},
+    {PROCESS_SET_SESSIONID, "SET_SESSIONID"}, {PROCESS_VM_OPERATION, "VM_OPERATION"},
+    {PROCESS_VM_READ, "VM_READ"}, {PROCESS_VM_WRITE, "VM_WRITE"}, {PROCESS_DUP_HANDLE, "DUP_HANDLE"},
+    {PROCESS_CREATE_PROCESS, "CREATE_PROCESS"}, {PROCESS_SET_QUOTA, "SET_QUOTA"}, {PROCESS_SET_INFORMATION, "SET_INFORMATION"},
+    {PROCESS_QUERY_INFORMATION, "QUERY_INFORMATION"}, {PROCESS_SUSPEND_RESUME, "SUSPEND_RESUME"},
+    {PROCESS_QUERY_LIMITED_INFORMATION, "QUERY_LIMITED_INFORMATION"},
+  };
+  size_t len = 0;
+  for (auto& b : bits) if (m & b.bit) {
+    int w = _snprintf_s(buf + len, sizeof(buf) - len, _TRUNCATE, "%s%s", len ? "|" : "", b.name);
+    if (w < 0) break; len += (size_t)w;
   }
+  return buf;
 }
 
 // ---------------------------------------------------------------------------
@@ -282,23 +295,53 @@ struct MapSession {
     LONGLONG t0 = qpc();
     LONG st = 0;
     const char* served = "direct";
-    bool ok = false;
+    bool ok = true;
+    const uint8_t* p = static_cast<const uint8_t*>(src);
+    const size_t CHUNK = rb::drv::kMaxXfer; // 64 KiB driver cap
 
-    SIZE_T wrote = 0;
-    ok = WriteProcessMemory(proc, (LPVOID)dst, src, len, &wrote) && wrote == len;
-    if (!ok) {
-      st = ntFromWin32(GetLastError());
-      if (isDenied(st) && ensureDrv()) {
-        served = "drv";
-        ok = rb::drv::mapWrite(drvH, dst, src, (uint32_t)len);
-        st = ok ? 0 : (LONG)0xC0000001;
-      }
+    // First attempt: chunked direct.
+    size_t off = 0;
+    bool directOk = true;
+    LONG directSt = 0;
+    while (off < len) {
+      const size_t n = (len - off) < CHUNK ? (len - off) : CHUNK;
+      if (!tryDirectWrite(dst + off, p + off, n, directSt)) { directOk = false; break; }
+      off += n;
     }
+
+    if (directOk) {
+      ok = true; st = 0;
+    } else if ((isDenied(directSt) || directSt == (LONG)0xC0000001) && ensureDrv()) {
+      served = "drv";
+      ok = true; st = 0; off = 0;
+      while (off < len) {
+        const size_t n = (len - off) < CHUNK ? (len - off) : CHUNK;
+        if (!rb::drv::mapWrite(drvH, dst + off, p + off, (uint32_t)n)) { ok = false; st = (LONG)0xC0000001; break; }
+        off += n;
+      }
+    } else {
+      ok = false; st = directSt;
+    }
+
     char extra[128];
     _snprintf_s(extra, sizeof(extra), _TRUNCATE, "dst=0x%llX len=0x%zX",
                 (unsigned long long)dst, len);
     logCall("write", served, st, ms(t0, qpc()), extra);
     return ok;
+  }
+
+  bool read(uint64_t src, void* dst, size_t len) {
+    SIZE_T got = 0;
+    if (ReadProcessMemory(proc, (LPVOID)src, dst, len, &got) && got == len) return true;
+    if (ensureDrv()) return rb::drv::read(drvH, src, dst, (uint32_t)len); // VM_READ may be stripped
+    return false;
+  }
+
+  bool tryDirectWrite(uint64_t dst, const void* src, size_t n, LONG& st) {
+    SIZE_T wrote = 0;
+    if (WriteProcessMemory(proc, (LPVOID)dst, src, n, &wrote) && wrote == n) return true;
+    st = ntFromWin32(GetLastError());
+    return false;
   }
 
   bool protect(uint64_t addr, size_t size, uint32_t prot) {
@@ -718,6 +761,7 @@ static bool manualMap(MapSession& s, const wchar_t* dllPath) {
   memcpy(blob.data(), stub.data(), stub.size());
   for (size_t i = 0; i < cbs.size(); ++i) memcpy(blob.data() + codeSize + i * 8, &cbs[i], 8);
   if (!s.write(stubBase, blob.data(), blob.size())) { say("  ! stub write failed"); return false; }
+  FlushInstructionCache(s.proc, (LPCVOID)stubBase, blob.size()); // W^X safety for freshly written code
 
   say("  tls=%zu pdata=%llu rtlAdd=0x%llX entry=0x%llX stub=0x%llX",
       cbs.size(), (unsigned long long)pdataCount, (unsigned long long)rtlAdd,
@@ -731,12 +775,7 @@ static bool manualMap(MapSession& s, const wchar_t* dllPath) {
   uint64_t status = 0;
   bool haveStatus = false;
   for (int i = 0; i < 40 && !haveStatus; ++i) {
-    SIZE_T got = 0;
-    if (ReadProcessMemory(s.proc, (LPVOID)statusVa, &status, sizeof(status), &got) &&
-        got == sizeof(status)) {
-      haveStatus = true;
-      break;
-    }
+    if (s.read(statusVa, &status, sizeof(status))) { haveStatus = true; break; }
     Sleep(5);
   }
   if (haveStatus) say("  RtlAddFunctionTable status=%llu (0=ok)", (unsigned long long)status);

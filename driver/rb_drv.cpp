@@ -223,6 +223,15 @@ static NTSTATUS rbAttach(ULONG pid, RB_ATTACH_OUT* out) {
 
     RtlZeroMemory(out, sizeof(*out));
 
+    // pid == 0 detaches (matches rb_client::attach doc + rb::drv::detach usage).
+    if (pid == 0) {
+        ExAcquireFastMutex(&g_lock);
+        rbDetachLocked();
+        ExReleaseFastMutex(&g_lock);
+        out->status = STATUS_SUCCESS;
+        return STATUS_SUCCESS;
+    }
+
     status = PsLookupProcessByProcessId((HANDLE)(ULONG_PTR)pid, &proc);
     if (!NT_SUCCESS(status)) { out->status = status; return status; }
 
@@ -268,10 +277,20 @@ static NTSTATUS rbMapAlloc(RB_MAP_ALLOC_IN* in, RB_MAP_ALLOC_OUT* out) {
     }
 
     // Honour caller BaseAddress: non-null base is a hard requirement, not a hint.
-    KeStackAttachProcess(g_target, &apc);
-    st = ZwAllocateVirtualMemory((HANDLE)(LONG_PTR)-1, &base, 0, &size,
-                                 MEM_COMMIT | MEM_RESERVE, in->prot);
-    KeUnstackDetachProcess(&apc);
+    // Zw* defaults PreviousMode=UserMode -> probes on kernel-stack args -> AV.
+    // Run under KernelMode and catch structured exceptions explicitly.
+    {
+        KPROCESSOR_MODE prevMode = KeSetPreviousMode(KernelMode);
+        KeStackAttachProcess(g_target, &apc);
+        __try {
+            st = ZwAllocateVirtualMemory((HANDLE)(LONG_PTR)-1, &base, 0, &size,
+                                         MEM_COMMIT | MEM_RESERVE, in->prot);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            st = STATUS_ACCESS_VIOLATION;
+        }
+        KeUnstackDetachProcess(&apc);
+        KeSetPreviousMode(prevMode);
+    }
 
     out->status = st;
     if (NT_SUCCESS(st)) {
@@ -297,9 +316,17 @@ static NTSTATUS rbMapProtect(RB_MAP_PROTECT_IN* in) {
     base = (PVOID)(ULONG_PTR)in->addr;
     size = (SIZE_T)in->size;
 
-    KeStackAttachProcess(g_target, &apc);
-    st = ZwProtectVirtualMemory((HANDLE)(LONG_PTR)-1, &base, &size, in->prot, &old);
-    KeUnstackDetachProcess(&apc);
+    {
+        KPROCESSOR_MODE prevMode = KeSetPreviousMode(KernelMode);
+        KeStackAttachProcess(g_target, &apc);
+        __try {
+            st = ZwProtectVirtualMemory((HANDLE)(LONG_PTR)-1, &base, &size, in->prot, &old);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            st = STATUS_ACCESS_VIOLATION;
+        }
+        KeUnstackDetachProcess(&apc);
+        KeSetPreviousMode(prevMode);
+    }
     return st;
 }
 
@@ -321,20 +348,32 @@ static NTSTATUS rbMapThread(RB_MAP_THREAD_IN* in) {
     cid.UniqueThread = (HANDLE)(ULONG_PTR)in->tid;
     InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
 
-    st = ZwOpenThread(&hThread, THREAD_ALL_ACCESS, &oa, &cid);
+    st = ZwOpenThread(&hThread,
+                      THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME | THREAD_QUERY_INFORMATION,
+                      &oa, &cid);
     if (!NT_SUCCESS(st)) return st;
 
-    st = ZwSuspendThread(hThread, &prev);
-    if (NT_SUCCESS(st)) {
-        RtlZeroMemory(&ctx, sizeof(ctx));
-        ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
-        st = ZwGetContextThread(hThread, &ctx);
-        if (NT_SUCCESS(st)) {
-            ctx.Rip = (DWORD64)in->entry;
-            ctx.Rcx = (DWORD64)in->param;
-            st = ZwSetContextThread(hThread, &ctx);
+    {
+        KPROCESSOR_MODE prevMode = KeSetPreviousMode(KernelMode);
+        __try {
+            st = ZwSuspendThread(hThread, &prev);
+            if (NT_SUCCESS(st)) {
+                RtlZeroMemory(&ctx, sizeof(ctx));
+                ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+                st = ZwGetContextThread(hThread, &ctx);
+                if (NT_SUCCESS(st)) {
+                    ctx.Rip = (DWORD64)in->entry;
+                    ctx.Rcx = (DWORD64)in->param;
+                    st = ZwSetContextThread(hThread, &ctx);
+                }
+                ZwResumeThread(hThread, &prev);
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            st = STATUS_ACCESS_VIOLATION;
+            // best-effort resume so we don't leave the thread suspended
+            __try { ZwResumeThread(hThread, &prev); } __except (EXCEPTION_EXECUTE_HANDLER) {}
         }
-        ZwResumeThread(hThread, &prev);
+        KeSetPreviousMode(prevMode);
     }
     ZwClose(hThread);
     return st;

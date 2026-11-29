@@ -1,6 +1,6 @@
 # RobRun — robrun
 
-C++20, x64, Release, Windows. External RPM.
+C++20, x64, Release, Windows. Unity IL2CPP **internal** manual-mapped cheat (not external RPM).
 
 ## Build
 
@@ -15,11 +15,10 @@ cmake --build build --config Release
 build\Release\robrun.exe --dump
 ```
 
-ROB RUN up. One verdict line per chain link — GWorld, OwningGameInstance,
-LocalPlayers, PlayerController, AcknowledgedPawn, PlayerCameraManager,
-CameraCache, PersistentLevel, Actors. Paste the printed addresses into
-offsets.h, drop the `// UNVERIFIED` tags, re-run until every line is PASS
-and the POV + 5 actors print live values.
+ROB RUN up. Module-relative offsets/RVAs come from deps/dump.cs
+(Unity IL2CPP, BattleEntitiesModel/il2cpp_class_from_name, SkinnedMeshRenderer)
+into `rob_run_internal/offsets.hpp`. Class markers are runtime-resolved;
+there is no GWorld/OwningGameInstance/PersistentLevel UE chain.
 
 ## Sens / radius / distance calibration
 

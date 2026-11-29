@@ -11,7 +11,7 @@ cmake -S . -B build -G "Visual Studio 17 2022" -A x64
 cmake --build build --config Release
 ```
 
-Outputs (typical): `build/rob_run_internal.dll`, `build/mapper_main.exe` (scaffold refusal only).
+Outputs (typical): `build/rob_run_internal.dll`, `driver/rb_map.exe`, legacy `mapper_main.exe`.
 
 Driver scaffold build (standalone):
 
@@ -27,7 +27,7 @@ ImGui: vendored at `rob_run_internal/deps/imgui` (v1.90.9). Required: `imgui*.cp
 1. **Preflight**: confirm Steam BUILD_ID `26807668` in `appmanifest_4262460.acf`. Confirm `deps/dump.cs` matches build. Do not use on mismatched patch.
 2. **Build**: clean Release x64 build. Verify no invented offsets; unresolved markers remain `TODO(...)` in `offsets.hpp`.
 3. **Launch game**: start ROB RUN, wait until main menu/swapchain is stable.
-4. **Load DLL (authorized local test only)**: load `rob_run_internal.dll` by a lawful method you own and are authorized to use. `StartCheat` calls `rb_start()`. `driver/mapper_main.exe` is scaffold-only and refuses; it does not map.
+4. **Load DLL (authorized local test only)**: load `rob_run_internal.dll` by a lawful method you own and are authorized to use. `StartCheat` calls `rb_start()`. Manual-map the DLL in with `driver/rb_map.exe rob_run_internal.dll "ROB RUN.exe"`; legacy `mapper_main.exe` is scaffold-only.
 5. **Overlay first**: press `Insert`. ImGui menu must open/close; mouse/keyboard captured when menu open. If no overlay, stop; validate DXGI Present hook/swapchain/device before enabling features.
 6. **Entity/ESP stage**: only after BattleModel root locator, dict layout, camera Matrix4x4 ABI/layout, world position/transform/bone chains are runtime-validated. Enable ESP master; verify boxes/names/dist/health/skeleton against known in-game entities. Disable if invalid.
 7. **Aim/combat stage**: only after raycast layerMask/QTI, camera VP, bone world positions, bullet speed/velocity sources, and fire hook candidates are runtime-validated. Test smoothing/delay/jitter/miss on private authorized environment. Silent aim/trigger remain stubbed until hook infra + fire-path validation exists.
@@ -64,10 +64,10 @@ ImGui: vendored at `rob_run_internal/deps/imgui` (v1.90.9). Required: `imgui*.cp
 | `rob_run_internal/evasion.hpp` | EAC exposure notes, ntdll unhook user-mode stub (no bypass), per-build hygiene notes. |
 | `rob_run_internal/unity_types.hpp` | Minimal Unity/IL2CPP struct/layout helpers used by wrappers. |
 | `rob_run_internal/CMakeLists.txt` | Builds `rob_run_internal.dll`; compiles vendored ImGui DX11+Win32 backends. |
-| `driver/mapper.cpp` | Manual-map loader **scaffold only**; reports status and hard-refuses. No BYOVD/injection chain shipped. |
+| `driver/mapper.cpp` | Legacy scaffold `mapper_main`; real mapper is `driver/rb_map.cpp`. |
 | `driver/vuln_driver.hpp` | Driver/map scaffold API + design checklist; not a working exploit chain. |
 | `driver/vuln_driver.cpp` | Scaffold refusal implementations; documents iqvw64e-style BYOVD exposure/risk. No kernel primitives/IOCTL abuse. |
-| `driver/CMakeLists.txt` | Builds `mapper_main.exe` scaffold refusal binary. |
+| `driver/CMakeLists.txt` | Builds `rb_map.exe`, legacy `mapper_main.exe`, `rb_drv`. |
 | `CMakeLists.txt` | Root build; adds `rob_run_internal` and `driver`. |
 | `deps/dump.cs` | Il2CppDumper output for BUILD_ID 26807668; source of offsets/RVAs. Not loaded whole. |
 | `deps/regen_slices.ps1` | Regenerates grep/range slices under `deps/slices/`. |
@@ -82,7 +82,7 @@ ImGui: vendored at `rob_run_internal/deps/imgui` (v1.90.9). Required: `imgui*.cp
 - Entity world position/transform/bone world positions, health, team/faction, alive/dead, player name unresolved.
 - Visibility layerMask/QueryTriggerInteraction unresolved; raycast is conservative.
 - Silent aim/triggerbot fire action unresolved; no detour/hook/input infra shipped.
-- `driver/` manual-map path is scaffold only; no working vulnerable-driver/EAC bypass exploit chain shipped.
+- `driver/` `rb_map` real manual mapper + `rb_drv` map IOCTLs; `mapper_main` legacy scaffold. No EAC bypass guarantee.
 
 ## Safety / Legality
 

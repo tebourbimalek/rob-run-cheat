@@ -29,7 +29,8 @@ set_target_properties(mapper_main PROPERTIES OUTPUT_NAME "mapper_main"
 
 # --- Phase 1: rb_map.exe — real manual mapper (console, static CRT) ----------
 add_executable(rb_map rb_map.cpp)
-target_compile_features(rb_map PRIVATE cxx_std_17)
+target_include_directories(rb_map PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_features(rb_map PRIVATE cxx_std_20)
 if(MSVC)
   set_property(TARGET rb_map PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
 endif()
