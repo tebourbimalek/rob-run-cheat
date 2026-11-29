@@ -45,6 +45,18 @@ PVOID
 NTAPI
 PsGetProcessSectionBaseAddress(_In_ PEPROCESS Process);
 
+NTKERNELAPI NTSTATUS NTAPI PsGetContextThread(_In_ HANDLE ThreadHandle, _Inout_ PCONTEXT ThreadContext, _In_ KPROCESSOR_MODE PreviousMode);
+NTKERNELAPI NTSTATUS NTAPI PsSetContextThread(_In_ HANDLE ThreadHandle, _In_ PCONTEXT ThreadContext, _In_ KPROCESSOR_MODE PreviousMode);
+// Zw* kernel routines the trimmed WDK NuGet ntddk.h omits (present in
+// ntoskrnl.lib; Zw* re-enters at PreviousMode=KernelMode). Prototypes are the
+// documented Nt* signatures with a leading underscore-free name.
+NTKERNELAPI NTSTATUS NTAPI ZwSuspendThread(_In_ HANDLE ThreadHandle, _Out_opt_ PULONG PreviousSuspendCount);
+NTKERNELAPI NTSTATUS NTAPI ZwResumeThread(_In_ HANDLE ThreadHandle, _Out_opt_ PULONG PreviousSuspendCount);
+NTKERNELAPI NTSTATUS NTAPI ZwOpenThread(_Out_ PHANDLE ThreadHandle, _In_ ACCESS_MASK DesiredAccess, _In_ POBJECT_ATTRIBUTES ObjectAttributes, _In_opt_ PCLIENT_ID ClientId);
+
+
+NTKERNELAPI NTSTATUS NTAPI ZwProtectVirtualMemory(_In_ HANDLE ProcessHandle, _Inout_ PVOID* BaseAddress, _Inout_ PSIZE_T RegionSize, _In_ ULONG NewProtect, _Out_ PULONG OldProtect);
+
 } // extern "C"
 
 // ---------------------------------------------------------------------------

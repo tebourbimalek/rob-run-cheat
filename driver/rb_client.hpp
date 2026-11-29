@@ -32,6 +32,7 @@ inline constexpr DWORD kIoctlMapAlloc   = CTL_CODE(FILE_DEVICE_UNKNOWN, 0x805, M
 inline constexpr DWORD kIoctlMapWrite   = CTL_CODE(FILE_DEVICE_UNKNOWN, 0x806, METHOD_BUFFERED, FILE_ANY_ACCESS);
 inline constexpr DWORD kIoctlMapProtect = CTL_CODE(FILE_DEVICE_UNKNOWN, 0x807, METHOD_BUFFERED, FILE_ANY_ACCESS);
 inline constexpr DWORD kIoctlMapThread  = CTL_CODE(FILE_DEVICE_UNKNOWN, 0x808, METHOD_BUFFERED, FILE_ANY_ACCESS);
+inline constexpr DWORD kIoctlModule     = CTL_CODE(FILE_DEVICE_UNKNOWN, 0x809, METHOD_BUFFERED, FILE_ANY_ACCESS);
 
 inline constexpr uint32_t kMaxXfer = 0x10000; // 64 KiB, driver-side cap
 
@@ -193,6 +194,23 @@ inline bool mapThread(HANDLE h, uint64_t entry, uint64_t param, uint32_t tid) {
   DWORD ret = 0;
   return DeviceIoControl(h, kIoctlMapThread, const_cast<MapThreadIn*>(&in), sizeof(in),
                          nullptr, 0, &ret, nullptr) != FALSE;
+}
+
+// Query a loaded module's base + SizeOfImage from the driver (works when
+// TH32CS_SNAPMODULE / ReadProcessMemory are stripped by EAC).
+inline bool module(HANDLE h, const wchar_t* name, uint64_t* base, uint64_t* size) {
+  if (!valid(h) || !name || !base || !size) return false;
+  struct { int32_t status; uint32_t reserved; uint64_t base; uint64_t size; } out{};
+  wchar_t scratch[64]{};
+  for (int i = 0; i < 63 && name[i]; ++i) scratch[i] = name[i];
+  DWORD ret = 0;
+  if (!DeviceIoControl(h, kIoctlModule, scratch, sizeof(scratch),
+                       scratch, sizeof(scratch), &ret, nullptr)) return false;
+  if (ret < sizeof(out)) return false;
+  std::memcpy(&out, scratch, sizeof(out));
+  if (out.status != 0) return false;
+  *base = out.base; *size = out.size;
+  return true;
 }
 
 } // namespace rb::drv

@@ -12,7 +12,7 @@ cmake --build build --config Release
 ## Offset refresh — chain links
 
 ```
-build\Release\robrun.exe --dump
+build\Release\rb_map.exe <dll> [exe-name]
 ```
 
 ROB RUN up. Module-relative offsets/RVAs come from deps/dump.cs
@@ -23,9 +23,9 @@ there is no GWorld/OwningGameInstance/PersistentLevel UE chain.
 ## Sens / radius / distance calibration
 
 ```
-build\Release\robrun.exe
+build\Release\rb_map.exe rob_run_internal.dll "ROB RUN.exe"
 ```
 
 ROB RUN up. Hold VK_XBUTTON1 while watching `targets / targets-in-fov` —
-adjust `Cfg.fovPx`, `Cfg.sens`, `Cfg.smooth`, `Cfg.headOffset`,
-`Cfg.maxDist` — the tunables in main.cpp.
+adjust `Cfg.fovPx`, `Cfg.sens`, `Cfg.smooth`, `Cfg.headOffset`, in `rob_run_internal/features.hpp`
+`Cfg.maxDist`.

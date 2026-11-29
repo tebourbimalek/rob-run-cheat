@@ -49,6 +49,9 @@ static std::string baseName(const char* path) {
   return p == std::string::npos ? s : s.substr(p + 1);
 }
 
+// driver-backed module lookup when usermode snapshot/RPM is stripped (EAC)
+static HANDLE g_drvH = INVALID_HANDLE_VALUE;   // set once ensureDrv() succeeds
+
 static bool ieq(const std::string& a, const std::string& b) {
   if (a.size() != b.size()) return false;
   for (size_t i = 0; i < a.size(); ++i)
@@ -101,7 +104,15 @@ static uint64_t remoteModuleBase(DWORD pid, const std::string& fileName) {
     } while (Module32NextW(snap, &me));
   }
   CloseHandle(snap);
-  return base;
+  if (base) return base;
+  // snapshot failed (EAC strips VM_READ); ask the driver via RB_IOCTL_MODULE.
+  if (rb::drv::valid(g_drvH)) {
+    wchar_t w[MAX_MODULE_NAME32 + 1]{};
+    MultiByteToWideChar(CP_ACP, 0, fileName.c_str(), -1, w, MAX_MODULE_NAME32);
+    uint64_t b = 0, sz = 0;
+    if (rb::drv::module(g_drvH, w, &b, &sz) && b) return b;
+  }
+  return 0;
 }
 
 static bool localOwner(uint64_t addr, std::string& name, uint64_t& base) {
@@ -261,6 +272,7 @@ struct MapSession {
     }
     drvH = h;
     drvReady = true;
+    g_drvH = h; // share with remoteModuleBase for RB_IOCTL_MODULE fallback
     say("  drv: attached pid=%lu main=0x%llX", pid, (unsigned long long)a.mainBase);
     return true;
   }
@@ -331,10 +343,25 @@ struct MapSession {
   }
 
   bool read(uint64_t src, void* dst, size_t len) {
-    SIZE_T got = 0;
-    if (ReadProcessMemory(proc, (LPVOID)src, dst, len, &got) && got == len) return true;
-    if (ensureDrv()) return rb::drv::read(drvH, src, dst, (uint32_t)len); // VM_READ may be stripped
-    return false;
+    const size_t CHUNK = rb::drv::kMaxXfer;
+    uint8_t* out = static_cast<uint8_t*>(dst);
+    size_t off = 0;
+    while (off < len) {
+      const size_t n = (len - off) < CHUNK ? (len - off) : CHUNK;
+      SIZE_T got = 0;
+      if (ReadProcessMemory(proc, (LPVOID)(src + off), out + off, n, &got) && got == n) { off += n; continue; }
+      if (ensureDrv()) {
+        bool ok = true; off = 0; // restart whole read through drv
+        while (off < len) {
+          const size_t m = (len - off) < CHUNK ? (len - off) : CHUNK;
+          if (!rb::drv::read(drvH, src + off, out + off, (uint32_t)m)) { ok = false; break; }
+          off += m;
+        }
+        return ok;
+      }
+      return false;
+    }
+    return true;
   }
 
   bool tryDirectWrite(uint64_t dst, const void* src, size_t n, LONG& st) {
@@ -398,15 +425,21 @@ struct MapSession {
   bool openPid(DWORD p, const char* name) {
     pid = p;
     exeName = name ? name : "?";
+    // Try full VM/thread bits first; under EAC those are stripped and OpenProcess
+    // fails, so fall back to minimal query + driver. Drop-bits-only breaks the
+    // no-driver selftest. ensureDrv() still brings the driver up before first alloc.
     proc = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION |
                            PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ,
                        FALSE, pid);
+    if (!proc)
+      proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!proc) { say("  ! OpenProcess failed (%lu)", GetLastError()); return false; }
     mask = queryMask(proc);
     say("  [handle ] granted=0x%08X  %s  pid=%lu", mask, maskName(mask), pid);
     say("  [handle ] VM_READ=%d VM_WRITE=%d VM_OP=%d CREATE_THREAD=%d",
         (mask & PROCESS_VM_READ) ? 1 : 0, (mask & PROCESS_VM_WRITE) ? 1 : 0,
         (mask & PROCESS_VM_OPERATION) ? 1 : 0, (mask & PROCESS_CREATE_THREAD) ? 1 : 0);
+    ensureDrv(); // bring the driver up before the first alloc, not lazily after denial
     return true;
   }
 

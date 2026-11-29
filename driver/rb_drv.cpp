@@ -40,6 +40,7 @@
 #define RB_IOCTL_MAP_WRITE   CTL_CODE(FILE_DEVICE_UNKNOWN, 0x806, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define RB_IOCTL_MAP_PROTECT CTL_CODE(FILE_DEVICE_UNKNOWN, 0x807, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define RB_IOCTL_MAP_THREAD  CTL_CODE(FILE_DEVICE_UNKNOWN, 0x808, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define RB_IOCTL_MODULE      CTL_CODE(FILE_DEVICE_UNKNOWN, 0x809, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 #define RB_MAX_XFER     0x10000u        // 64 KiB per IOCTL
 #define RB_PAGE         0x1000u
@@ -90,6 +91,10 @@ typedef struct _RB_MAP_THREAD_IN {
     ULONG  tid;
     ULONG  reserved;
 } RB_MAP_THREAD_IN;
+
+#define RB_MODULE_NAME_MAX 64
+typedef struct _RB_MODULE_IN { WCHAR name[RB_MODULE_NAME_MAX]; } RB_MODULE_IN;
+typedef struct _RB_MODULE_OUT { LONG status; ULONG reserved; UINT64 base; UINT64 size; } RB_MODULE_OUT;
 #pragma pack(pop)
 
 static PEPROCESS    g_target   = NULL;
@@ -168,12 +173,12 @@ static UINT64 rbImageSizeInTarget(UINT64 base) {
 }
 
 // Called with the target address space already attached.
-static NTSTATUS rbFindGameAssembly(UINT64* gaBase, UINT64* gaSize) {
+static NTSTATUS rbFindModule(PCWSTR wanted, UINT64* base, UINT64* size) {
     NTSTATUS status = STATUS_NOT_FOUND;
     PRB_PEB peb = (PRB_PEB)PsGetProcessPeb(g_target);
+    ULONG wantedLen = (ULONG)wcslen(wanted);
 
-    *gaBase = 0;
-    *gaSize = 0;
+    *base = 0; *size = 0;
     if (!peb || !peb->Ldr) return STATUS_NOT_FOUND;
 
     __try {
@@ -183,30 +188,19 @@ static NTSTATUS rbFindGameAssembly(UINT64* gaBase, UINT64* gaSize) {
             PRB_LDR_DATA_TABLE_ENTRY mod =
                 CONTAINING_RECORD(e, RB_LDR_DATA_TABLE_ENTRY, InMemoryOrderLinks);
             UNICODE_STRING* name = &mod->BaseDllName;
-            if (!name->Buffer || name->Length != 17 * sizeof(WCHAR)) continue;
-            if (_wcsnicmp(name->Buffer, L"GameAssembly.dll", 17) != 0) continue;
-
-            // Runtime validator: the base must be page aligned and hold MZ.
-            if (!mod->DllBase ||
-                (((ULONG_PTR)mod->DllBase) & (PAGE_SIZE - 1)) != 0) {
-                status = STATUS_INVALID_ADDRESS;
-                break;
-            }
-            if (*(PUSHORT)mod->DllBase != IMAGE_DOS_SIGNATURE) {
-                status = STATUS_INVALID_IMAGE_FORMAT;
-                break;
-            }
-            *gaBase = (UINT64)(ULONG_PTR)mod->DllBase;
-            *gaSize = (UINT64)mod->SizeOfImage;
-            status = STATUS_SUCCESS;
-            break;
+            if (!name->Buffer || name->Length != wantedLen * sizeof(WCHAR)) continue;
+            if (_wcsnicmp(name->Buffer, wanted, wantedLen) != 0) continue;
+            if (!mod->DllBase || (((ULONG_PTR)mod->DllBase) & (PAGE_SIZE - 1)) != 0) { status = STATUS_INVALID_ADDRESS; break; }
+            if (*(PUSHORT)mod->DllBase != IMAGE_DOS_SIGNATURE) { status = STATUS_INVALID_IMAGE_FORMAT; break; }
+            *base = (UINT64)(ULONG_PTR)mod->DllBase; *size = (UINT64)mod->SizeOfImage;
+            status = STATUS_SUCCESS; break;
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        *gaBase = 0;
-        *gaSize = 0;
-        status = STATUS_ACCESS_VIOLATION;
-    }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { *base = 0; *size = 0; status = STATUS_ACCESS_VIOLATION; }
     return status;
+}
+
+static NTSTATUS rbFindGameAssembly(UINT64* gaBase, UINT64* gaSize) {
+    return rbFindModule(L"GameAssembly.dll", gaBase, gaSize);
 }
 
 static VOID rbDetachLocked(VOID) {
@@ -277,10 +271,10 @@ static NTSTATUS rbMapAlloc(RB_MAP_ALLOC_IN* in, RB_MAP_ALLOC_OUT* out) {
     }
 
     // Honour caller BaseAddress: non-null base is a hard requirement, not a hint.
-    // Zw* defaults PreviousMode=UserMode -> probes on kernel-stack args -> AV.
-    // Run under KernelMode and catch structured exceptions explicitly.
+    // NOTE: Zw* already re-enters at PreviousMode=KernelMode (that is the
+    // difference from Nt*); SEH is the real safety here.
     {
-        KPROCESSOR_MODE prevMode = KeSetPreviousMode(KernelMode);
+        
         KeStackAttachProcess(g_target, &apc);
         __try {
             st = ZwAllocateVirtualMemory((HANDLE)(LONG_PTR)-1, &base, 0, &size,
@@ -289,7 +283,7 @@ static NTSTATUS rbMapAlloc(RB_MAP_ALLOC_IN* in, RB_MAP_ALLOC_OUT* out) {
             st = STATUS_ACCESS_VIOLATION;
         }
         KeUnstackDetachProcess(&apc);
-        KeSetPreviousMode(prevMode);
+        
     }
 
     out->status = st;
@@ -317,7 +311,7 @@ static NTSTATUS rbMapProtect(RB_MAP_PROTECT_IN* in) {
     size = (SIZE_T)in->size;
 
     {
-        KPROCESSOR_MODE prevMode = KeSetPreviousMode(KernelMode);
+        
         KeStackAttachProcess(g_target, &apc);
         __try {
             st = ZwProtectVirtualMemory((HANDLE)(LONG_PTR)-1, &base, &size, in->prot, &old);
@@ -325,7 +319,7 @@ static NTSTATUS rbMapProtect(RB_MAP_PROTECT_IN* in) {
             st = STATUS_ACCESS_VIOLATION;
         }
         KeUnstackDetachProcess(&apc);
-        KeSetPreviousMode(prevMode);
+        
     }
     return st;
 }
@@ -349,22 +343,22 @@ static NTSTATUS rbMapThread(RB_MAP_THREAD_IN* in) {
     InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
 
     st = ZwOpenThread(&hThread,
-                      THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME | THREAD_QUERY_INFORMATION,
+                      THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION,
                       &oa, &cid);
     if (!NT_SUCCESS(st)) return st;
 
     {
-        KPROCESSOR_MODE prevMode = KeSetPreviousMode(KernelMode);
+        
         __try {
             st = ZwSuspendThread(hThread, &prev);
             if (NT_SUCCESS(st)) {
                 RtlZeroMemory(&ctx, sizeof(ctx));
                 ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
-                st = ZwGetContextThread(hThread, &ctx);
+                st = PsGetContextThread(hThread, &ctx, KernelMode);
                 if (NT_SUCCESS(st)) {
                     ctx.Rip = (DWORD64)in->entry;
                     ctx.Rcx = (DWORD64)in->param;
-                    st = ZwSetContextThread(hThread, &ctx);
+                    st = PsSetContextThread(hThread, &ctx, KernelMode);
                 }
                 ZwResumeThread(hThread, &prev);
             }
@@ -373,7 +367,7 @@ static NTSTATUS rbMapThread(RB_MAP_THREAD_IN* in) {
             // best-effort resume so we don't leave the thread suspended
             __try { ZwResumeThread(hThread, &prev); } __except (EXCEPTION_EXECUTE_HANDLER) {}
         }
-        KeSetPreviousMode(prevMode);
+        
     }
     ZwClose(hThread);
     return st;
@@ -502,6 +496,17 @@ static NTSTATUS rbControl(PDEVICE_OBJECT dev, PIRP irp) {
         if (inLen < sizeof(in) || !inBuf) { status = STATUS_BUFFER_TOO_SMALL; break; }
         in = *(RB_MAP_THREAD_IN*)inBuf;
         status = rbMapThread(&in);
+        break;
+    }
+
+    case RB_IOCTL_MODULE: {
+        RB_MODULE_IN in; RB_MODULE_OUT out;
+        if (inLen < sizeof(in) || outLen < sizeof(out) || !inBuf) { status = STATUS_BUFFER_TOO_SMALL; break; }
+        in = *(RB_MODULE_IN*)inBuf; in.name[RB_MODULE_NAME_MAX - 1] = 0;
+        RtlZeroMemory(&out, sizeof(out));
+        __try { out.status = rbFindModule(in.name, &out.base, &out.size); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { out.status = STATUS_ACCESS_VIOLATION; }
+        *(RB_MODULE_OUT*)inBuf = out; info = sizeof(out); status = STATUS_SUCCESS;
         break;
     }
 

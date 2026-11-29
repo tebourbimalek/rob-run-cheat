@@ -67,7 +67,7 @@ ImGui: vendored at `rob_run_internal/deps/imgui` (v1.90.9). Required: `imgui*.cp
 | `driver/mapper.cpp` | Legacy scaffold `mapper_main`; real mapper is `driver/rb_map.cpp`. |
 | `driver/vuln_driver.hpp` | Driver/map scaffold API + design checklist; not a working exploit chain. |
 | `driver/vuln_driver.cpp` | Scaffold refusal implementations; documents iqvw64e-style BYOVD exposure/risk. No kernel primitives/IOCTL abuse. |
-| `driver/CMakeLists.txt` | Builds `rb_map.exe`, legacy `mapper_main.exe`, `rb_drv`. |
+| `driver/CMakeLists.txt` | Builds `rb_map.exe`, legacy `mapper_main.exe`. `rb_drv.sys` is built separately via `driver/build_driver.ps1` (WDK). |
 | `CMakeLists.txt` | Root build; adds `rob_run_internal` and `driver`. |
 | `deps/dump.cs` | Il2CppDumper output for BUILD_ID 26807668; source of offsets/RVAs. Not loaded whole. |
 | `deps/regen_slices.ps1` | Regenerates grep/range slices under `deps/slices/`. |
@@ -82,7 +82,7 @@ ImGui: vendored at `rob_run_internal/deps/imgui` (v1.90.9). Required: `imgui*.cp
 - Entity world position/transform/bone world positions, health, team/faction, alive/dead, player name unresolved.
 - Visibility layerMask/QueryTriggerInteraction unresolved; raycast is conservative.
 - Silent aim/triggerbot fire action unresolved; no detour/hook/input infra shipped.
-- `driver/` `rb_map` real manual mapper + `rb_drv` map IOCTLs; `mapper_main` legacy scaffold. No EAC bypass guarantee.
+- `driver/` `rb_map` real manual mapper + `rb_drv` map IOCTLs (`rb_drv.sys` built via WDK script, not CMake); `mapper_main` legacy scaffold. No EAC bypass guarantee.
 
 ## Safety / Legality
 
