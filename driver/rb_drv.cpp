@@ -103,6 +103,8 @@ static DEVICE_OBJECT* g_device = NULL;
 static PVOID        g_ImageBase = NULL;
 static ULONG        g_ImageSize = 0;
 static PKEVENT      g_PanicEvent = NULL;
+static BOOLEAN      g_mapped = FALSE;
+static BOOLEAN      g_tornDown = FALSE;
 
 // Map-time context. The mapper finds the ".rbctx!map" magic in the copied image
 // and writes the allocation base (+8) and size (+16) here before calling entry,
@@ -406,6 +408,7 @@ static NTSTATUS rbControl(PDEVICE_OBJECT dev, PIRP irp) {
 
     UNREFERENCED_PARAMETER(dev);
 
+    __try {
     switch (code) {
     case RB_IOCTL_ATTACH:
         if (inLen < sizeof(ULONG) || outLen < sizeof(RB_ATTACH_OUT)) {
@@ -513,6 +516,10 @@ static NTSTATUS rbControl(PDEVICE_OBJECT dev, PIRP irp) {
     default:
         break;
     }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        status = STATUS_ACCESS_VIOLATION;
+        info = 0;
+    }
 
     irp->IoStatus.Status = status;
     irp->IoStatus.Information = info;
@@ -530,12 +537,14 @@ static NTSTATUS rbControl(PDEVICE_OBJECT dev, PIRP irp) {
 // ---------------------------------------------------------------------------
 typedef VOID (NTAPI* PFN_FREE_INDEP)(PVOID, SIZE_T);
 typedef VOID (NTAPI* PFN_STALL)(ULONG);
+typedef VOID (NTAPI* PFN_TERM)(NTSTATUS);
 
 typedef struct _RB_REAPER_CTX {
     PVOID          imageBase;   // +0x00
     ULONG          imageSize;   // +0x08
     PFN_STALL      stall;       // +0x10
     PFN_FREE_INDEP freePages;   // +0x18
+    PFN_TERM       terminate;   // +0x20
 } RB_REAPER_CTX;
 
 // start routine receives Context in rcx.
@@ -552,6 +561,8 @@ static const UCHAR g_ReaperCode[] = {
     0x48, 0x8B, 0x0B,
     0x8B, 0x53, 0x08,
     0xFF, 0x53, 0x18,
+    0x31, 0xC9,
+    0xFF, 0x53, 0x20,
     0xEB, 0xFE
 };
 
@@ -574,6 +585,7 @@ static VOID rbScheduleReap(VOID) {
     ctx->imageSize = g_ImageSize;
     ctx->stall     = (PFN_STALL)rbGetRoutine(L"KeStallExecutionProcessor");
     ctx->freePages = (PFN_FREE_INDEP)rbGetRoutine(L"MmFreeIndependentPages");
+    ctx->terminate = (PFN_TERM)rbGetRoutine(L"PsTerminateSystemThread");
 
     HANDLE th = NULL;
     NTSTATUS st = PsCreateSystemThread(&th, THREAD_ALL_ACCESS, NULL, NULL, NULL,
@@ -583,6 +595,8 @@ static VOID rbScheduleReap(VOID) {
 
 static VOID rbTeardown(VOID) {
     UNICODE_STRING sym;
+    if (g_tornDown) return;   // idempotent: UNLOAD then DriverUnload is one teardown
+    g_tornDown = TRUE;
     RtlInitUnicodeString(&sym, RB_SYMLINK_NAME);
     IoDeleteSymbolicLink(&sym);
     if (g_PanicEvent) {
@@ -593,7 +607,7 @@ static VOID rbTeardown(VOID) {
         IoDeleteDevice(g_device);
         g_device = NULL;
     }
-    rbScheduleReap();
+    if (g_mapped) rbScheduleReap();   // only free pages WE own (manual map), never loader image
 }
 
 static VOID rbDriverUnload(PDRIVER_OBJECT drv) {
@@ -604,6 +618,19 @@ static VOID rbDriverUnload(PDRIVER_OBJECT drv) {
 // ---------------------------------------------------------------------------
 // entry
 // ---------------------------------------------------------------------------
+#ifdef RB_MINIMAL
+static VOID rbMinUnload(PDRIVER_OBJECT d) { if (d->DeviceObject) IoDeleteDevice(d->DeviceObject); }
+extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING registryPath) {
+    UNREFERENCED_PARAMETER(registryPath);
+    UNICODE_STRING devName; PDEVICE_OBJECT device = NULL; NTSTATUS status;
+    RtlInitUnicodeString(&devName, RB_DEVICE_NAME);
+    status = IoCreateDevice(drv, 0, &devName, FILE_DEVICE_UNKNOWN, FILE_DEVICE_SECURE_OPEN, FALSE, &device);
+    if (!NT_SUCCESS(status)) return status;
+    device->Flags |= DO_BUFFERED_IO; device->Flags &= ~DO_DEVICE_INITIALIZING;
+    drv->DriverUnload = rbMinUnload;
+    return STATUS_SUCCESS;
+}
+#else
 extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING registryPath) {
     UNICODE_STRING devName, symName;
     PDEVICE_OBJECT device = NULL;
@@ -661,4 +688,5 @@ extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING registryPath
     drv->DriverUnload                         = rbDriverUnload;
 
     return STATUS_SUCCESS;
-}
+} // end full DriverEntry
+#endif // RB_MINIMAL

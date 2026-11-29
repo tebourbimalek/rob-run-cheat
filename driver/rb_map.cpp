@@ -835,6 +835,8 @@ int main() {
   wchar_t exeName[MAX_PATH] = L"ROB RUN.exe";
   std::wstring dllPath;
   DWORD forcePid = 0;
+  bool probeMode = false;
+  for (int i = 1; i < argc; ++i) if (wcscmp(argv[i], L"--probe") == 0) probeMode = true;
   if (argc >= 3) {
     bool digits = argv[2][0] != 0;
     for (const wchar_t* p = argv[2]; *p; ++p) if (*p < L'0' || *p > L'9') { digits = false; break; }
@@ -855,12 +857,24 @@ int main() {
   }
 
   say("rb_map — manual mapper (transport split)");
-  if (dllPath.empty()) { say("usage: rb_map.exe <dll> [exe-name]"); return 2; }
+  if (dllPath.empty() && !probeMode) { say("usage: rb_map.exe <dll> [exe-name] | --probe [pid]"); return 2; }
   say("dll: %ls", dllPath.c_str());
 
   MapSession s;
   const bool opened = forcePid ? s.openPid(forcePid, "pid") : s.openTarget(exeName);
   if (!opened) { say("! target not running / cannot open (%ls)", exeName); return 3; }
+  if (probeMode) {
+    // read-only probe: attach -> RB_IOCTL_MODULE GameAssembly.dll -> 16-byte read. No alloc/write/thread.
+    if (!s.drvReady) { say("probe: drv not ready"); return 4; }
+    uint64_t mbase = 0, msize = 0;
+    const bool got = rb::drv::module(s.drvH, L"GameAssembly.dll", &mbase, &msize);
+    say("probe module GameAssembly.dll hit=%d base=0x%llX size=0x%llX", got, (unsigned long long)mbase, (unsigned long long)msize);
+    uint8_t hdr[16]{};
+    bool rd = false;
+    if (got && mbase) { rd = rb::drv::read(s.drvH, mbase, hdr, sizeof(hdr)); say("probe read16 ok=%d bytes=%02X %02X %02X %02X", rd, hdr[0], hdr[1], hdr[2], hdr[3]); }
+    say("result: %s", (got && rd) ? "PROBE-OK" : "PROBE-FAIL");
+    return (got && rd) ? 0 : 1;
+  }
 
   const bool ok = manualMap(s, dllPath.c_str());
   say("result: %s", ok ? "MAPPED" : "FAILED");
